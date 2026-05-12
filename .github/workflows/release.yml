@@ -1,0 +1,71 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*.*.*'
+
+# 需要写权限才能创建 Release
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Verify userscript exists
+        run: |
+          ls -la userscript/movie-annotation-booster.user.js
+          echo "----- head -----"
+          head -30 userscript/movie-annotation-booster.user.js
+
+      - name: Verify version matches tag
+        run: |
+          TAG="${GITHUB_REF_NAME#v}"   # v1.2.1 -> 1.2.1
+          HEADER_VER=$(grep -E '^// @version' userscript/movie-annotation-booster.user.js | head -1 | awk '{print $3}')
+          echo "tag = $TAG  /  header @version = $HEADER_VER"
+          if [ "$TAG" != "$HEADER_VER" ]; then
+            echo "::error::Tag ($TAG) and .user.js @version ($HEADER_VER) do NOT match!"
+            echo "Bump the @version in userscript/movie-annotation-booster.user.js before tagging."
+            exit 1
+          fi
+
+      - name: Extract changelog for this version (best-effort)
+        id: changelog
+        run: |
+          TAG="${GITHUB_REF_NAME}"
+          NOTES_FILE="$(mktemp)"
+          {
+            echo "## 安装 / 更新"
+            echo ""
+            echo "- **新用户**：点下面资源里的 \`movie-annotation-booster.user.js\`，Tampermonkey 会自动弹窗询问安装"
+            echo "- **老用户**：Tampermonkey 会自动检查 \`@updateURL\` 推送这次更新，无需手动操作"
+            echo ""
+            echo "## 本次变更"
+            echo ""
+            # 取上次 tag 到现在的 commit 作为 release note
+            LAST_TAG=$(git describe --tags --abbrev=0 HEAD^ 2>/dev/null || true)
+            if [ -n "$LAST_TAG" ]; then
+              git log "$LAST_TAG..HEAD" --pretty=format:'- %s (%h)' -- userscript/ || true
+            else
+              echo '- 首次发布'
+            fi
+            echo ""
+            echo ""
+            echo "---"
+            echo "Built from commit \`$GITHUB_SHA\`"
+          } > "$NOTES_FILE"
+          echo "path=$NOTES_FILE" >> "$GITHUB_OUTPUT"
+
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          name: ${{ github.ref_name }}
+          body_path: ${{ steps.changelog.outputs.path }}
+          draft: false
+          prerelease: false
+          files: |
+            userscript/movie-annotation-booster.user.js
