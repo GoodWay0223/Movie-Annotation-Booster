@@ -1,27 +1,18 @@
 /* =============================================================================
- *  Movie Annotation Scraper (Stage B) - v1.0.0
+ *  Movie Annotation Scraper (Stage B) - v2.0.0
  *  -----------------------------------------------------------------------------
  *  Target  : https://tvi.v.qq.com/movie-annotation/#/  (影视库 page)
  *  Purpose : Acquire the full film catalog and export CSV + JSON.
  *
- *  Verified result (2026-05-12):
- *    The /api/films endpoint is NOT paginated — it returns the full catalog
- *    in a single response (currently 95 films, matches UI footer "共 95 部作品").
- *    Earlier 0.2 "data:[]" was a status-filter artifact; 0.3 lazy-scroll path
- *    was unnecessary. v1.0 keeps the simple "hook + trigger" path with a
- *    60s replay fallback for resilience.
+ *  2026-06-17 (v2.0): Site now uses React with client-side filtering.
+ *    All film data is stored in React state — no API call needed.
+ *    v2.0 extracts data directly from React fiber tree; network
+ *    hook+POST is only a fallback if React extraction fails.
  *
  *  Auth strategy:
- *    The page injects `Authorization` + `X-Auth-Code` via axios request
- *    interceptor on its own axios instance. A naive fetch from console
- *    gets 401. So we:
- *
- *      1) Install a one-shot fetch/XHR interceptor on the page.
- *      2) Auto-click "全部" status tabs to force the page to re-issue
- *         `GET /api/films` via its own axios (with full auth).
- *      3) Capture the response body; only accept data.length > 0.
- *      4) Fallback: if no non-empty response in 60s, replay the request
- *         ourselves using the headers we captured from the in-flight call.
+ *    Primary: walk React fiber tree, find component with film array
+ *    in hooks state (type name 'MS'). Instant, no network needed.
+ *    Fallback: hook + POST {"action":"list"} with captured auth.
  *
  *  Usage:
  *    Paste into F12 Console while logged-in on the 影视库 page. The script
@@ -44,13 +35,67 @@
   const API_PATH = '/movie-annotation/api/films';
 
   // =============================================================
-  //  Hook + trigger + replay
+  //  React state 直接提取 + 网络 hook 兜底
   // =============================================================
   function acquireCatalog() {
     return new Promise((resolve, reject) => {
+
+      // ===== 策略 A: 从 React 内存中提取 =====
+      function tryExtractFromReact() {
+        try {
+          var all = document.querySelectorAll('*');
+          for (var i = 0; i < all.length; i++) {
+            var ck = Object.keys(all[i]).find(function(k) { return k.startsWith('__reactContainer$'); });
+            if (ck) {
+              var container = all[i][ck];
+              var visited = new Set();
+              function walk(node, depth) {
+                if (!node || depth > 40 || visited.has(node)) return null;
+                visited.add(node);
+                var ms = node.memoizedState;
+                while (ms) {
+                  var q = ms.queue;
+                  if (q && q.lastRenderedState) {
+                    var rs = q.lastRenderedState;
+                    if (Array.isArray(rs) && rs.length >= 50 && rs[0] && rs[0].title && rs[0].id) {
+                      console.log(`${TAG} ✅ extracted ${rs.length} films from React state (type=${node.type?.name || 'anon'})`, STYLE_OK);
+                      return rs;
+                    }
+                    if (typeof rs === 'object' && rs !== null && !Array.isArray(rs)) {
+                      for (var k of Object.keys(rs)) {
+                        if (Array.isArray(rs[k]) && rs[k].length >= 50 && rs[k][0] && rs[k][0].title) {
+                          console.log(`${TAG} ✅ extracted ${rs[k].length} films from React state.${k}`, STYLE_OK);
+                          return rs[k];
+                        }
+                      }
+                    }
+                  }
+                  ms = ms.next;
+                }
+                return walk(node.child, depth + 1) || walk(node.sibling, depth + 1) || walk(node.return, depth + 1);
+              }
+              return walk(container, 0);
+            }
+          }
+        } catch (e) {
+          console.log(`${TAG} React extraction failed: ${e.message}`, STYLE_WARN);
+        }
+        return null;
+      }
+
+      var reactData = tryExtractFromReact();
+      if (reactData) {
+        resolve({ data: reactData });
+        return;
+      }
+
+      console.log(`${TAG} React extraction not available, falling back to network...`, STYLE_WARN);
+
+      // ===== 策略 B: 网络兜底 =====
       const TIMEOUT_MS = 60_000;
       let done = false;
       let lastCapturedHeaders = null;
+      let tryingPost = false;
 
       const nativeFetch = window.fetch;
       const nativeXHROpen = XMLHttpRequest.prototype.open;
@@ -63,33 +108,35 @@
         try { XMLHttpRequest.prototype.send = nativeXHRSend; } catch {}
         try { XMLHttpRequest.prototype.setRequestHeader = nativeXHRSetReqHeader; } catch {}
       }
-      function settle(data) { if (done) return; done = true; clearTimeout(timer); uninstall(); resolve(data); }
+      function finish(err, data) {
+        if (done) return; done = true; clearTimeout(timer); uninstall();
+        if (err) reject(err); else resolve(data);
+      }
       function matches(u) { try { return String(u).includes(API_PATH); } catch { return false; } }
 
-      const timer = setTimeout(async () => {
+      async function tryDirectPost() {
+        if (done || tryingPost || !lastCapturedHeaders) return;
+        tryingPost = true;
+        try {
+          const res = await nativeFetch(`${API_PATH}?_t=${Date.now()}`, {
+            method: 'POST', credentials: 'include',
+            headers: { ...lastCapturedHeaders, 'Content-Type': 'application/json' },
+            body: JSON.stringify({ action: 'list' }),
+          });
+          if (done) return;
+          const json = await res.json();
+          if (json && Array.isArray(json.data) && json.data.length > 0) finish(null, json);
+        } catch (e) {
+          console.log(`${TAG} direct POST failed: ${e.message}`, STYLE_WARN);
+        } finally { tryingPost = false; }
+      }
+
+      const timer = setTimeout(() => {
         if (done) return;
-        if (lastCapturedHeaders) {
-          console.log(`${TAG} 60s timeout, replaying request with captured auth...`, STYLE_WARN);
-          uninstall();
-          done = true;
-          try {
-            const res = await fetch(`${API_PATH}?_t=${Date.now()}`, {
-              method: 'GET', credentials: 'include', headers: { ...lastCapturedHeaders },
-            });
-            if (res.ok) {
-              const json = await res.json();
-              if (json && Array.isArray(json.data) && json.data.length > 0) return resolve(json);
-              return reject(new Error('replay-empty-data'));
-            }
-            return reject(new Error(`replay-http-${res.status}`));
-          } catch (e) { return reject(new Error(`replay-error: ${e.message}`)); }
-        }
-        uninstall();
-        done = true;
-        reject(new Error('interceptor-timeout-60s'));
+        if (lastCapturedHeaders) tryDirectPost().catch(() => finish(new Error('timeout-60s')));
+        else finish(new Error('timeout-60s-no-auth'));
       }, TIMEOUT_MS);
 
-      // fetch hook
       window.fetch = function (input, init) {
         const u = typeof input === 'string' ? input : (input && input.url) || '';
         if (matches(u)) {
@@ -102,21 +149,11 @@
             if (input instanceof Request) { try { input.headers.forEach((v, k) => { h[k] = v; }); } catch {} }
             if (Object.keys(h).length > 0) lastCapturedHeaders = h;
           } catch {}
+          if (lastCapturedHeaders && !done) setTimeout(() => { tryDirectPost(); }, 100);
         }
-        const p = nativeFetch.apply(this, arguments);
-        if (matches(u)) {
-          p.then(async (res) => {
-            try {
-              const json = JSON.parse(await res.clone().text());
-              if (json && Array.isArray(json.data) && json.data.length > 0) settle(json);
-              else if (json && Array.isArray(json.data)) console.log(`${TAG} got data=[] (status-filtered view), waiting for "全部" response...`, STYLE_WARN);
-            } catch {}
-          }).catch(() => {});
-        }
-        return p;
+        return nativeFetch.apply(this, arguments);
       };
 
-      // XHR hook
       XMLHttpRequest.prototype.open = function (method, url) {
         try { this.__scraperUrl = url; this.__scraperHeaders = {}; } catch {}
         return nativeXHROpen.apply(this, arguments);
@@ -127,43 +164,13 @@
       };
       XMLHttpRequest.prototype.send = function (body) {
         if (matches(this.__scraperUrl)) {
-          if (this.__scraperHeaders && Object.keys(this.__scraperHeaders).length > 0) {
-            lastCapturedHeaders = { ...this.__scraperHeaders };
-          }
-          this.addEventListener('loadend', () => {
-            try {
-              const txt = (this.responseType === '' || this.responseType === 'text') ? this.responseText : JSON.stringify(this.response);
-              const json = JSON.parse(txt);
-              if (json && Array.isArray(json.data) && json.data.length > 0) settle(json);
-              else if (json && Array.isArray(json.data)) console.log(`${TAG} got data=[] (status-filtered view), waiting for "全部" response...`, STYLE_WARN);
-            } catch {}
-          });
+          if (this.__scraperHeaders && Object.keys(this.__scraperHeaders).length > 0) lastCapturedHeaders = { ...this.__scraperHeaders };
+          if (lastCapturedHeaders && !done) setTimeout(() => { tryDirectPost(); }, 100);
         }
         return nativeXHRSend.apply(this, arguments);
       };
 
-      console.log(`${TAG} 🎯 Interceptor armed (60s window).`, STYLE_INFO);
-
-      // Auto-trigger sequence: status tabs cycle so the page MUST refetch.
-      setTimeout(() => {
-        if (done) return;
-        try {
-          const all = Array.from(document.querySelectorAll('button,a,div,span,li'));
-          const findByText = (txt) => all.filter(el =>
-            (el.textContent || '').trim() === txt && el.offsetParent !== null && el.children.length < 3);
-          const seq = ['标注中', '未标注', '已标注', '全部', '全部'];
-          let delay = 0, clicked = 0;
-          for (const label of seq) {
-            for (const el of findByText(label)) {
-              setTimeout(() => { if (!done) { try { el.click(); } catch {} } }, delay);
-              delay += 150;
-              clicked++;
-            }
-          }
-          if (clicked > 0) console.log(`${TAG} auto-clicked ${clicked} tab(s), ends on "全部"`, STYLE_INFO);
-          else console.log(`${TAG} no tabs found, please click "全部" manually (top-right status bar)`, STYLE_WARN);
-        } catch (e) { console.log(`${TAG} auto-trigger error: ${e.message}`, STYLE_WARN); }
-      }, 100);
+      console.log(`${TAG} 🎯 network hook armed (60s fallback)`, STYLE_INFO);
     });
   }
 

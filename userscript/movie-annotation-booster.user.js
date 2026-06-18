@@ -2,8 +2,8 @@
 // @name         Movie Annotation Booster
 // @name:zh-CN   Movie Annotation Booster · 电影标注提效
 // @namespace    https://github.com/GoodWay0223/Movie-Annotation-Booster
-// @version      1.3.0
-// @description  腾讯视频电影镜头标注平台 (tvi.v.qq.com/movie-annotation) 提效工具：悬浮面板 + 可勾选字段 + Excel/CSV 一键导出影视库
+// @version      2.0.0
+// @description  腾讯视频电影镜头标注平台 (tvi.v.qq.com/movie-annotation) 提效工具：悬浮面板 + 可勾选字段 + Excel/CSV 一键导出影视库 + 扫描电影数量
 // @author       godwayxiong熊 (实习生) · 825121444@qq.com
 // @match        *://tvi.v.qq.com/movie-annotation/*
 // @match        *://tvi.v.qq.com/movie-annotation
@@ -193,6 +193,10 @@
       .mab-export-btn:active { transform: translateY(0); }
       .mab-export-btn[data-state="loading"] { opacity: .7; cursor: wait; }
 
+      .mab-scan-btn:hover { transform: translateY(-1px); box-shadow: 0 4px 12px rgba(59,130,246,.4); }
+      .mab-scan-btn:active { transform: translateY(0); }
+      .mab-scan-btn[data-state="loading"] { opacity: .7; cursor: wait; }
+
       .mab-meta {
         font-size: 11px; color: var(--mab-text-dim);
         margin-top: 8px; text-align: center;
@@ -302,13 +306,74 @@
   }
 
   // ============================================================
-  //  核心：hook + trigger + replay 获取完整 catalog
+  //  核心：从 React 状态直接提取电影数据（优先），兜底 hook+POST
   // ============================================================
   function acquireCatalog() {
     return new Promise((resolve, reject) => {
+
+      // ===== 策略 A: 从 React 内存中提取（毫秒级）=====
+      function tryExtractFromReact() {
+        try {
+          // 找 React container
+          var container = null;
+          var all = doc.querySelectorAll('*');
+          for (var i = 0; i < all.length; i++) {
+            var ck = Object.keys(all[i]).find(function(k) { return k.startsWith('__reactContainer$'); });
+            if (ck) { container = all[i][ck]; break; }
+          }
+          if (!container) return null;
+          console.log(`${TAG} React container found, walking fiber tree...`);
+
+          var visited = new Set();
+          function walk(node, depth) {
+            if (!node || depth > 40 || visited.has(node)) return null;
+            visited.add(node);
+            // 遍历 memoizedState hooks 链表
+            var ms = node.memoizedState;
+            while (ms) {
+              var q = ms.queue;
+              if (q && q.lastRenderedState) {
+                var rs = q.lastRenderedState;
+                // 找到包含电影数据的数组
+                if (Array.isArray(rs) && rs.length >= 50 && rs[0] && rs[0].title && rs[0].id) {
+                  console.log(`${TAG} ✅ extracted ${rs.length} films from React state (component: ${node.type?.name || node.type?.displayName || 'anon'})`);
+                  return rs;
+                }
+                // 对象中有 data 数组
+                if (typeof rs === 'object' && rs !== null && !Array.isArray(rs)) {
+                  for (var k of Object.keys(rs)) {
+                    if (Array.isArray(rs[k]) && rs[k].length >= 50 && rs[k][0] && rs[k][0].title) {
+                      console.log(`${TAG} ✅ extracted ${rs[k].length} films from React state.${k}`);
+                      return rs[k];
+                    }
+                  }
+                }
+              }
+              ms = ms.next;
+            }
+            return walk(node.child, depth + 1) || walk(node.sibling, depth + 1) || walk(node.return, depth + 1);
+          }
+          return walk(container, 0);
+        } catch (e) {
+          console.log(`${TAG} React extraction failed: ${e.message}, falling back to network...`);
+          return null;
+        }
+      }
+
+      var reactData = tryExtractFromReact();
+      if (reactData) {
+        // React 提取成功，包装成 API 格式 { data: [...] }
+        resolve({ data: reactData });
+        return;
+      }
+
+      console.log(`${TAG} React extraction not available, falling back to network hook...`);
+
+      // ===== 策略 B: 兜底 — hook + 主动 POST =====
       const TIMEOUT_MS = 60_000;
       let done = false;
       let lastCapturedHeaders = null;
+      let tryingPost = false;
 
       const nativeFetch = win.fetch;
       const nativeXHROpen = win.XMLHttpRequest.prototype.open;
@@ -321,29 +386,42 @@
         try { win.XMLHttpRequest.prototype.send = nativeXHRSend; } catch {}
         try { win.XMLHttpRequest.prototype.setRequestHeader = nativeXHRSetReqHeader; } catch {}
       }
-      function settle(data) { if (done) return; done = true; clearTimeout(timer); uninstall(); resolve(data); }
+      function finish(err, data) {
+        if (done) return;
+        done = true;
+        clearTimeout(timer);
+        uninstall();
+        if (err) reject(err);
+        else resolve(data);
+      }
       function matches(u) { try { return String(u).includes(API_PATH); } catch { return false; } }
 
-      const timer = setTimeout(async () => {
-        if (done) return;
-        if (lastCapturedHeaders) {
-          uninstall();
-          done = true;
-          try {
-            const res = await nativeFetch.call(win, `${API_PATH}?_t=${Date.now()}`, {
-              method: 'GET', credentials: 'include', headers: { ...lastCapturedHeaders },
-            });
-            if (res.ok) {
-              const json = await res.json();
-              if (json && Array.isArray(json.data) && json.data.length > 0) return resolve(json);
-              return reject(new Error('replay-empty-data'));
-            }
-            return reject(new Error(`replay-http-${res.status}`));
-          } catch (e) { return reject(new Error(`replay-error: ${e.message}`)); }
+      async function tryDirectPost() {
+        if (done || tryingPost || !lastCapturedHeaders) return;
+        tryingPost = true;
+        try {
+          const res = await nativeFetch.call(win, `${API_PATH}?_t=${Date.now()}`, {
+            method: 'POST',
+            credentials: 'include',
+            headers: { ...lastCapturedHeaders, 'Content-Type': 'application/json' },
+            body: JSON.stringify({ action: 'list' }),
+          });
+          if (done) return;
+          const json = await res.json();
+          if (json && Array.isArray(json.data) && json.data.length > 0) {
+            finish(null, json);
+          }
+        } catch (e) {
+          console.log(`${TAG} direct POST failed:`, e.message);
+        } finally {
+          tryingPost = false;
         }
-        uninstall();
-        done = true;
-        reject(new Error('timeout-60s'));
+      }
+
+      const timer = setTimeout(() => {
+        if (done) return;
+        if (lastCapturedHeaders) tryDirectPost().catch(() => finish(new Error('timeout-60s')));
+        else finish(new Error('timeout-60s-no-auth'));
       }, TIMEOUT_MS);
 
       win.fetch = function (input, init) {
@@ -358,17 +436,9 @@
             if (input instanceof Request) { try { input.headers.forEach((v, k) => { h[k] = v; }); } catch {} }
             if (Object.keys(h).length > 0) lastCapturedHeaders = h;
           } catch {}
+          if (lastCapturedHeaders && !done) setTimeout(() => { tryDirectPost(); }, 100);
         }
-        const p = nativeFetch.apply(this, arguments);
-        if (matches(u)) {
-          p.then(async (res) => {
-            try {
-              const json = JSON.parse(await res.clone().text());
-              if (json && Array.isArray(json.data) && json.data.length > 0) settle(json);
-            } catch {}
-          }).catch(() => {});
-        }
-        return p;
+        return nativeFetch.apply(this, arguments);
       };
 
       win.XMLHttpRequest.prototype.open = function (method, url) {
@@ -381,37 +451,13 @@
       };
       win.XMLHttpRequest.prototype.send = function (body) {
         if (matches(this.__mabUrl)) {
-          if (this.__mabHeaders && Object.keys(this.__mabHeaders).length > 0) {
-            lastCapturedHeaders = { ...this.__mabHeaders };
-          }
-          this.addEventListener('loadend', () => {
-            try {
-              const txt = (this.responseType === '' || this.responseType === 'text') ? this.responseText : JSON.stringify(this.response);
-              const json = JSON.parse(txt);
-              if (json && Array.isArray(json.data) && json.data.length > 0) settle(json);
-            } catch {}
-          });
+          if (this.__mabHeaders && Object.keys(this.__mabHeaders).length > 0) lastCapturedHeaders = { ...this.__mabHeaders };
+          if (lastCapturedHeaders && !done) setTimeout(() => { tryDirectPost(); }, 100);
         }
         return nativeXHRSend.apply(this, arguments);
       };
 
-      // 触发：依次点状态 tab，结尾停在"全部"
-      setTimeout(() => {
-        if (done) return;
-        try {
-          const all = Array.from(doc.querySelectorAll('button,a,div,span,li'));
-          const findByText = (txt) => all.filter(el =>
-            (el.textContent || '').trim() === txt && el.offsetParent !== null && el.children.length < 3);
-          const seq = ['标注中', '未标注', '已标注', '全部', '全部'];
-          let delay = 0;
-          for (const label of seq) {
-            for (const el of findByText(label)) {
-              setTimeout(() => { if (!done) { try { el.click(); } catch {} } }, delay);
-              delay += 150;
-            }
-          }
-        } catch {}
-      }, 100);
+      console.log(`${TAG} 🎯 network hook armed (60s fallback)`);
     });
   }
 
@@ -630,11 +676,13 @@
         </div>
 
         <div class="mab-section">
-          <div class="mab-section-title">🛠 更多功能（敬请期待）</div>
-          <div style="font-size:11px; color:var(--mab-text-dim); line-height:1.7;">
-            · 进入单片标注页时的镜头边界吸附<br>
-            · 四维度备注模板快捷插入<br>
-            · 我的剪辑进度看板
+          <div class="mab-section-title">🛠 更多功能</div>
+          <button class="mab-scan-btn" data-action="scan" style="width:100%; padding:10px; border-radius:8px; background:linear-gradient(135deg, #3b82f6, #8b5cf6); color:#fff; border:none; cursor:pointer; font-size:14px; font-weight:700; letter-spacing:.5px; transition:transform .1s ease, box-shadow .1s ease; margin-bottom:10px;">
+            🔍 扫描电影数量
+          </button>
+          <div id="mab-scan-result" style="font-size:12px; color:var(--mab-text); line-height:1.6; padding:8px; background:var(--mab-bg-2); border-radius:6px; display:none;">
+            <div style="font-weight:600; margin-bottom:4px;">📊 扫描结果</div>
+            <div id="mab-scan-detail"></div>
           </div>
         </div>
 
@@ -681,9 +729,53 @@
     });
 
     panel.querySelector('[data-action="export"]').addEventListener('click', doExport);
+    panel.querySelector('[data-action="scan"]').addEventListener('click', doScan);
 
     doc.body.appendChild(panel);
     applyFabPosition(_state.fabPos);   // 让面板与 FAB 同侧
+  }
+
+  // ============================================================
+  //  面板视口适配 - 确保菜单完全可见
+  // ============================================================
+  function adjustPanelToViewport() {
+    const panel = doc.getElementById('mab-panel');
+    if (!panel || panel.dataset.open !== 'true') return;
+
+    const rect = panel.getBoundingClientRect();
+    const vh = win.innerHeight;
+    const vw = win.innerWidth;
+    const MARGIN = 10;
+
+    // 计算面板当前 bottom 值
+    let bottom = parseInt(panel.style.bottom) || 0;
+
+    // 检查顶部是否超出
+    if (rect.top < MARGIN) {
+      // 面板太高，顶部超出视口，调整 bottom 使面板顶部留边距
+      const panelHeight = rect.height;
+      bottom = vh - panelHeight - MARGIN;
+      if (bottom < MARGIN) bottom = MARGIN; // 防止底部也超出
+      panel.style.bottom = `${bottom}px`;
+    }
+
+    // 检查底部是否超出（面板有 max-height，但仍可能超出）
+    const newRect = panel.getBoundingClientRect();
+    if (newRect.bottom > vh - MARGIN) {
+      bottom = bottom + (vh - MARGIN - newRect.bottom);
+      if (bottom < MARGIN) bottom = MARGIN;
+      panel.style.bottom = `${bottom}px`;
+    }
+
+    // 检查水平方向是否超出
+    if (rect.left < MARGIN) {
+      panel.style.left = `${MARGIN}px`;
+      panel.style.right = 'auto';
+    }
+    if (rect.right > vw - MARGIN) {
+      panel.style.right = `${MARGIN}px`;
+      panel.style.left = 'auto';
+    }
   }
 
   // ============================================================
@@ -727,6 +819,15 @@
     else if (open) renderPanel();
     // render 后再 apply 一次位置
     applyFabPosition(_state.fabPos);
+
+    // 面板显示后，调整到视口内
+    if (open) {
+      requestAnimationFrame(() => {
+        requestAnimationFrame(() => {
+          adjustPanelToViewport();
+        });
+      });
+    }
   }
 
   // ============================================================
@@ -781,6 +882,71 @@
       console.error(`${TAG} 导出失败:`, e);
       toast(`❌ 导出失败：${e.message}`, 'error', 5000);
       if (btn) { btn.dataset.state = ''; btn.textContent = '📥 一键导出'; }
+    }
+  }
+
+  // ============================================================
+  //  扫描电影数量
+  // ============================================================
+  async function doScan() {
+    const panel = doc.getElementById('mab-panel');
+    const scanBtn = panel ? panel.querySelector('[data-action="scan"]') : null;
+    const resultDiv = doc.getElementById('mab-scan-result');
+    const detailDiv = doc.getElementById('mab-scan-detail');
+
+    if (scanBtn) { scanBtn.dataset.state = 'loading'; scanBtn.textContent = '⏳ 扫描中...'; }
+
+    toast('正在扫描电影数量（~3 秒）...', 'info', 3000);
+
+    try {
+      const raw = await acquireCatalog();
+      const rows = normalize(raw);
+      const total = rows.length;
+
+      // 分析数据
+      const maxRowNo = Math.max(...rows.map(r => r.rowNo));
+      const maxId = Math.max(...rows.map(r => r.id || 0));
+      const after95 = rows.filter(r => r.rowNo > 95).length;
+      const categories = {};
+      rows.forEach(r => {
+        const cat = r.category || '未分类';
+        categories[cat] = (categories[cat] || 0) + 1;
+      });
+
+      // 显示结果
+      let html = `<div>✅ 共 <strong style="color:#10b981;">${total}</strong> 部电影</div>`;
+      html += `<div>📊 最大序号: ${maxRowNo} | 最大ID: ${maxId}</div>`;
+
+      if (after95 > 0) {
+        html += `<div style="color:#f59e0b; margin-top:4px;">⚠️ 有 <strong>${after95}</strong> 部电影在 95 部之后（序号 ${96}~${maxRowNo}）</div>`;
+      } else {
+        html += `<div style="color:#10b981; margin-top:4px;">✅ 当前只有 ${total} 部电影（≤95）</div>`;
+      }
+
+      html += `<div style="margin-top:6px; font-size:11px; color:var(--mab-text-dim);">分类统计: ${Object.entries(categories).map(([k, v]) => `${k}(${v})`).join(', ')}</div>`;
+
+      if (detailDiv) detailDiv.innerHTML = html;
+      if (resultDiv) resultDiv.style.display = 'block';
+
+      console.log(`${TAG} ✅ 扫描完成 — ${total} 部电影`, rows);
+      toast(`✅ 扫描完成：共 ${total} 部电影`, 'ok', 3000);
+
+      // 结果显示后，调整面板位置（可能因为内容增加而导致面板超出视口）
+      requestAnimationFrame(() => {
+        requestAnimationFrame(() => {
+          adjustPanelToViewport();
+        });
+      });
+
+      if (scanBtn) {
+        scanBtn.dataset.state = '';
+        scanBtn.textContent = '🔍 重新扫描';
+      }
+    } catch (e) {
+      console.error(`${TAG} 扫描失败:`, e);
+      toast(`❌ 扫描失败：${e.message}`, 'error', 5000);
+
+      if (scanBtn) { scanBtn.dataset.state = ''; scanBtn.textContent = '🔍 扫描电影数量'; }
     }
   }
 
@@ -882,7 +1048,15 @@
 
       // 恢复面板显示（如果之前是开的）
       const panel = doc.getElementById('mab-panel');
-      if (panel && panel.dataset.open === 'true') panel.style.display = '';
+      if (panel && panel.dataset.open === 'true') {
+        panel.style.display = '';
+        // 等待渲染完成后调整位置
+        requestAnimationFrame(() => {
+          requestAnimationFrame(() => {
+            adjustPanelToViewport();
+          });
+        });
+      }
 
       // 抑制紧随其后的 click 事件（pointer up 后浏览器会派发 click）
       suppressNextClick = true;
@@ -917,6 +1091,8 @@
         persistState();
         applyFabPosition(_state.fabPos);
       }
+      // 同时调整面板位置
+      adjustPanelToViewport();
     });
   }
 
@@ -948,6 +1124,7 @@
     try {
       GM_registerMenuCommand('🎬 打开 / 关闭面板', () => togglePanel());
       GM_registerMenuCommand('📥 快速导出（用上次的设置）', doExport);
+      GM_registerMenuCommand('🔍 扫描电影数量', doScan);
       GM_registerMenuCommand('ℹ️ 关于 Movie Annotation Booster', () => {
         const v = (typeof GM_info !== 'undefined' && GM_info.script && GM_info.script.version) || '?';
         alert(
